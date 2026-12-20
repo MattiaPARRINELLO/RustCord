@@ -466,7 +466,7 @@ fn composer_atoms(text: &str, picked: &[crate::features::PickedMention]) -> Vec<
 
 /// A pill's colours: its role colour (`color`, 0 for none) on a tint of it,
 /// else Discord's mention blue on the accent, as [`role_chip`] draws them.
-fn pill_colors(t: &crate::style::Theme, color: u32) -> (Color32, Color32) {
+pub(super) fn pill_colors(t: &crate::style::Theme, color: u32) -> (Color32, Color32) {
     let a = |c: Color32, alpha: f32| crate::style::rgba(c.r(), c.g(), c.b(), (alpha * 255.0).round() as u8);
     if color != 0 {
         let c = Color32::from_rgb((color >> 16) as u8, (color >> 8) as u8, color as u8);
@@ -2284,7 +2284,8 @@ impl RustCord {
             UiAction::GuildPage(guild, page) => self.open_guild_page(guild, page),
             UiAction::UseCommand(name) => {
                 if let Some(ch) = self.current_channel {
-                    self.drafts.insert(ch, format!("/{name}"));
+                    // (With the space, the one command by that name is picked.)
+                    self.drafts.insert(ch, format!("/{name} "));
                     self.compose.focus_composer = true;
                 }
             }
@@ -4764,16 +4765,60 @@ impl RustCord {
                     }
                 }
             });
-            let r = row.response.rect;
-            let (x0, x1, y_mid, y_end, rad) = (left + 36.0, left + 68.0, r.center().y, r.bottom() + 4.0, 6.0);
-            let mut pts = vec![pos2(x0, y_end), pos2(x0, y_mid + rad)];
-            for k in 1..=6 {
-                let a = std::f32::consts::FRAC_PI_2 * k as f32 / 6.0;
-                pts.push(pos2(x0 + rad - rad * a.cos(), y_mid + rad - rad * a.sin()));
-            }
-            pts.push(pos2(x1, y_mid));
             if !compact {
-                ui.painter().add(Shape::line(pts, Stroke::new(2.0_f32, t.interactive_muted)));
+                reply_spine(ui, left, row.response.rect, t.interactive_muted);
+            }
+        } else if let Some((user, name)) = m.interaction_metadata.as_ref().filter(|_| matches!(m.kind, 20 | 23)).and_then(|i| Some((i.user.as_ref()?, i.name.as_deref()?))) {
+            // A command's answer: Discord's "VR used /remind" above it, where a
+            // reply's quote would be, joined by the same spine.
+            let row = ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.add_space(if compact { 64.0 } else { 72.0 });
+                ui.set_height(18.0);
+                let (rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                paint_avatar(ui, rect, Some(user.avatar_or_default(32)), user.display_name());
+                let guild = self.guild_of(m);
+                let member = guild.and_then(|g| self.store.members.get(&(g, user.id)));
+                let shown = member
+                    .and_then(|i| i.nick.clone())
+                    .or_else(|| self.store.nick_in(guild, Some(m.channel_id), user.id))
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| crate::streamer::name(user).into_owned());
+                let role = member.filter(|_| super::ROLE_COLORS.load(std::sync::atomic::Ordering::Relaxed) == 0).and_then(|i| self.store.role_color(guild, &i.roles));
+                let name_color = role.map_or(t.header_primary, |c| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8));
+                // (A context menu command goes by its name alone.)
+                let command = if m.kind == 20 { format!("/{name}") } else { name.to_string() };
+                for piece in placeholders(&crate::i18n::tr("{user} used {command}")) {
+                    match piece {
+                        Ok("user") => {
+                            let label = Label::new(RichText::new(&shown).font(crate::style::medium(14.0)).color(name_color.gamma_multiply(0.64))).selectable(false).sense(Sense::click());
+                            let r = ui.add(label).on_hover_cursor(CursorIcon::PointingHand);
+                            if r.clicked() {
+                                let at = r.interact_pointer_pos().unwrap_or(r.rect.right_top());
+                                actions.push(UiAction::OpenProfile { user: Box::new(user.clone()), guild, pos: at + vec2(12.0, -40.0) });
+                            }
+                        }
+                        Ok(_) => {
+                            let label = Label::new(RichText::new(&command).font(crate::style::medium(14.0)).color(t.text_link.gamma_multiply(0.64))).selectable(false).sense(Sense::click());
+                            let r = ui.add(label).on_hover_cursor(CursorIcon::PointingHand);
+                            if r.hovered() {
+                                ui.painter().hline(r.rect.x_range(), r.rect.bottom() - 2.0, Stroke::new(1.0_f32, t.text_link.gamma_multiply(0.64)));
+                            }
+                            if r.clicked() && m.kind == 20 {
+                                actions.push(UiAction::UseCommand(name.to_string()));
+                            }
+                        }
+                        Err(text) => {
+                            let text = text.trim();
+                            if !text.is_empty() {
+                                ui.add(Label::new(RichText::new(text).size(14.0).color(t.text_normal)).selectable(false));
+                            }
+                        }
+                    }
+                }
+            });
+            if !compact {
+                reply_spine(ui, left, row.response.rect, t.interactive_muted);
             }
         }
 
@@ -6202,14 +6247,25 @@ impl RustCord {
         if std::mem::take(&mut self.compose.focus_composer) {
             ui.memory_mut(|m| m.request_focus(id));
         }
-        let focused = self.compose.upload_edit.is_none() && self.compose.remove_attachment.is_none() && ui.memory(|m| m.has_focus(id));
+        // (While a command is filled in, its pills have the keyboard: see slash.rs.)
+        let commanding = self.compose.command.as_ref().is_some_and(|d| d.channel == ch);
+        let focused = self.compose.upload_edit.is_none() && self.compose.remove_attachment.is_none() && !commanding && ui.memory(|m| m.has_focus(id));
         // VoiceMessages: while its button is held, the keyboard leaves the draft alone.
         let recording = self.voice_message_frame(ui, ch);
         let focused = focused && !recording;
+        // An input method's Enter picks its word; it doesn't send (#383).
+        // (Only this composer's state changes: a thread's is drawn beside it.)
+        let was_composing = self.compose.ime_channel == Some(ch);
+        let composing = focused && ui.input_mut(|i| i.focused && filter_ime_enter(&mut i.events, was_composing));
+        if composing {
+            self.compose.ime_channel = Some(ch);
+        } else if was_composing {
+            self.compose.ime_channel = None;
+        }
         // While the command list is up, arrows move in it and Enter/Tab pick.
         let listing = {
             let d = self.drafts.get(&ch).map(String::as_str).unwrap_or("");
-            d.starts_with('/') && self.slash_listing(d) && self.compose.command.is_none() && self.compose.apps_dismissed.as_ref().map_or(true, |(c, x)| *c != ch || x != d)
+            d.starts_with('/') && self.slash_listing(ch, d) && self.compose.command.is_none() && self.compose.apps_dismissed.as_ref().map_or(true, |(c, x)| *c != ch || x != d)
         };
         if focused && listing {
             ui.input_mut(|i| {
@@ -6355,6 +6411,7 @@ impl RustCord {
         let mut misspelled: Vec<std::ops::Range<usize>> = Vec::new();
         let mut clicked_word: Option<std::ops::Range<usize>> = None;
         let mut apps = false;
+        let mut command_send = false;
         // Discord: 56 px inside a 1 px border, 8 px corners; over a client theme
         // the gradient with its 50 % black overlay (like the user panel).
         let themed = t.layered();
@@ -6362,7 +6419,7 @@ impl RustCord {
         let resp = Frame::none()
             .fill(if themed { Color32::TRANSPARENT } else { t.input_bg })
             .stroke(Stroke::new(1.0_f32, t.border_subtle))
-            .rounding(if replying { Rounding { nw: 0.0, ne: 0.0, sw: 8.0, se: 8.0 } } else { Rounding::same(8.0) })
+            .rounding(if replying || commanding { Rounding { nw: 0.0, ne: 0.0, sw: 8.0, se: 8.0 } } else { Rounding::same(8.0) })
             .inner_margin(Margin { left: 1.0, right: 1.0, top: 1.0, bottom: 1.0 })
             .show(ui, |ui| {
                 // Pending uploads tray.
@@ -6395,6 +6452,13 @@ impl RustCord {
                 let condensed = ui.available_width() + 2.0 <= 450.0;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
+                    // A slash command being filled in takes the row (slash.rs).
+                    if let Some(row) = self.command_composer(ui, ch) {
+                        emoji_at = row.emoji_at;
+                        expr_buttons = row.emoji_button;
+                        command_send = row.send;
+                        return row.edit;
+                    }
                     // "+" upload button: a plain 20 px plus in a 32 px button, 12 px in.
                     ui.add_space(11.0);
                     let (row, b) = ui.allocate_exact_size(vec2(32.0, 56.0), Sense::click());
@@ -6692,7 +6756,7 @@ impl RustCord {
             }
         }
         let send = send || send_clicked;
-        if send && self.compose.command.as_ref().is_some_and(|d| d.channel == ch) {
+        if command_send {
             self.submit_command(ch);
         } else if send {
             let text = draft.trim().to_string();
@@ -7725,10 +7789,68 @@ fn chat_blocker(ui: &mut Ui, t: &crate::style::Theme, id: &'static str, glyph: O
 /// allows 4,000 with Nitro (premium type 2; Classic and Basic don't get it)
 /// and 2,000 otherwise, and counts as JavaScript does: UTF-16 units, so an
 /// emoji outside the basic plane counts as 2.
+/// Discord's curved "spine" from the avatar column up to a reply's quote
+/// (or a command's "used" line) in `row`.
+fn reply_spine(ui: &Ui, left: f32, row: Rect, color: Color32) {
+    let (x0, x1, y_mid, y_end, rad) = (left + 36.0, left + 68.0, row.center().y, row.bottom() + 4.0, 6.0);
+    let mut pts = vec![pos2(x0, y_end), pos2(x0, y_mid + rad)];
+    for k in 1..=6 {
+        let a = std::f32::consts::FRAC_PI_2 * k as f32 / 6.0;
+        pts.push(pos2(x0 + rad - rad * a.cos(), y_mid + rad - rad * a.sin()));
+    }
+    pts.push(pos2(x1, y_mid));
+    ui.painter().add(Shape::line(pts, Stroke::new(2.0_f32, color)));
+}
+
+/// A translated line in its pieces: `Ok(name)` for each `{name}`, `Err(text)`
+/// for the text between them (each language puts them in its own order).
+fn placeholders(text: &str) -> Vec<Result<&str, &str>> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find('{') {
+        let Some(close) = rest[open..].find('}') else { break };
+        if open > 0 {
+            out.push(Err(&rest[..open]));
+        }
+        out.push(Ok(&rest[open + 1..open + close]));
+        rest = &rest[open + close + 1..];
+    }
+    if !rest.is_empty() {
+        out.push(Err(rest));
+    }
+    out
+}
+
 fn over_limit(text: &str, premium_type: Option<u8>) -> Option<(usize, usize)> {
     let limit = if premium_type == Some(2) { 4000 } else { 2000 };
     let len = text.encode_utf16().count();
     (len > limit).then_some((len, limit))
+}
+
+/// Drop this frame's Enter presses while an input method composes a word, or
+/// commits one (the Enter that confirms it). `composing`: it was composing
+/// at the end of the last frame; returns whether it still is.
+fn filter_ime_enter(events: &mut Vec<egui::Event>, mut composing: bool) -> bool {
+    use egui::{Event, ImeEvent};
+    let mut confirming = composing;
+    for event in events.iter() {
+        match event {
+            Event::Ime(ImeEvent::Preedit(text)) => {
+                composing = !text.is_empty();
+                confirming |= composing;
+            }
+            Event::Ime(ImeEvent::Commit(_)) => {
+                confirming = true;
+                composing = false;
+            }
+            Event::Ime(ImeEvent::Disabled) => composing = false,
+            _ => {}
+        }
+    }
+    if confirming {
+        events.retain(|e| !matches!(e, Event::Key { key: Key::Enter, pressed: true, .. }));
+    }
+    composing
 }
 
 /// A plugin message action's icon (the Rencord puzzle piece if it has none).
@@ -7882,6 +8004,37 @@ mod tests {
         assert!((h - (280.0 + 4.0 + 2.0 * square + 4.0)).abs() < 0.01, "{h}");
         // Nine: three rows of three.
         assert_eq!(cells(9).0[8], r(2.0 * (square + 4.0), 2.0 * (square + 4.0), square, square));
+    }
+
+    #[test]
+    fn enter_confirms_the_ime_before_it_sends() {
+        use egui::{Event, ImeEvent};
+        let enter = Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let preedit = Event::Ime(ImeEvent::Preedit("ㄓ".into()));
+        let commit = Event::Ime(ImeEvent::Commit("中".into()));
+        let mut events = vec![preedit.clone()];
+        let composing = filter_ime_enter(&mut events, false);
+        let mut events = vec![enter.clone()];
+        let composing = filter_ime_enter(&mut events, composing);
+        assert!(events.is_empty());
+        let mut events = vec![enter.clone(), commit.clone(), Event::Ime(ImeEvent::Disabled)];
+        assert!(!filter_ime_enter(&mut events, composing));
+        assert_eq!(events, [commit.clone(), Event::Ime(ImeEvent::Disabled)]);
+        let mut events = vec![enter.clone()];
+        assert!(!filter_ime_enter(&mut events, false));
+        assert_eq!(events, [enter.clone()]);
+        let mut events = vec![preedit.clone(), commit.clone(), enter];
+        assert!(!filter_ime_enter(&mut events, false));
+        assert_eq!(events, [preedit, commit]);
+        assert!(!filter_ime_enter(&mut vec![Event::Ime(ImeEvent::Disabled)], true));
+    }
+
+    #[test]
+    fn a_translated_line_comes_apart_at_its_placeholders() {
+        assert_eq!(placeholders("{user} used {command}"), [Ok("user"), Err(" used "), Ok("command")]);
+        assert_eq!(placeholders("{user}が{command}を使用しました"), [Ok("user"), Err("が"), Ok("command"), Err("を使用しました")]);
+        assert_eq!(placeholders("{user} hat {command} verwendet"), [Ok("user"), Err(" hat "), Ok("command"), Err(" verwendet")]);
+        assert_eq!(placeholders("no braces"), [Err("no braces")]);
     }
 
     #[test]
