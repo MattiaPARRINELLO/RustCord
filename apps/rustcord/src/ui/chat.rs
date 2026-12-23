@@ -4572,16 +4572,20 @@ impl RustCord {
     /// `base` in the author's display-name font: the one they set for this
     /// server when they did, else their own.
     pub(super) fn author_font(&self, m: &Message, base: FontId) -> FontId {
+        if !super::NAME_STYLES.load(std::sync::atomic::Ordering::Relaxed) {
+            return base;
+        }
         let own = match self.live_member(m) {
             Some(info) => info.styles.as_ref(),
             None => m.member.as_ref().and_then(|mem| mem.display_name_styles.as_ref()),
         };
+        // The server's font replaces the author's own, so it's read straight
+        // off the style instead of cloning the whole user into `name_font`.
         match own {
-            Some(style) => {
-                let mut author = m.author.clone();
-                author.display_name_styles = Some(style.clone());
-                super::name_font(&author, base)
-            }
+            Some(style) => match crate::style::dns_family(style.font_id) {
+                Some(family) => FontId::new(base.size, family),
+                None => base,
+            },
             None => super::name_font(&m.author, base),
         }
     }
