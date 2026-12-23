@@ -4,6 +4,7 @@
 use crate::backend::{Backend, Command, Event};
 use crate::store::{Page, Store};
 use crate::style::{bold_font, self, Theme};
+use crate::ui::channel_nav::{can_visit, ChannelNav, Visit};
 use discord::gateway::GatewayEvent;
 use discord::model::{
     AllowedMentions, Id, LocalMeta, Message, MessageReference, OutgoingMessage, ReactionEmoji,
@@ -499,6 +500,9 @@ pub struct RustCord {
     pub nav_back: Vec<NavEntry>,
     pub nav_forward: Vec<NavEntry>,
     pub nav_current: Option<NavEntry>,
+    /// Recently visited text channels, walked by the mouse's side buttons
+    /// (see `ui::channel_nav`).
+    pub channel_nav: ChannelNav,
     /// Recent mentions popout (title bar inbox): anchor + result.
     pub inbox: Option<crate::ui::inbox::Inbox>,
     pub inbox_opened_frame: u64,
@@ -1055,6 +1059,7 @@ impl RustCord {
             nav_back: Vec::new(),
             nav_forward: Vec::new(),
             nav_current: None,
+            channel_nav: ChannelNav::default(),
             inbox: None,
             inbox_opened_frame: 0,
             saved: Default::default(),
@@ -1920,6 +1925,7 @@ impl RustCord {
         self.current_guild = None;
         self.current_channel = None;
         self.last_channel.clear();
+        self.channel_nav.clear();
         self.channel_scroll.clear();
         self.channel_scroll_restored.clear();
         self.drafts.clear();
@@ -3324,6 +3330,51 @@ impl RustCord {
         self.select_channel(target.channel);
         self.friends_open = target.friends;
         self.nav_current = Some(self.nav_here());
+    }
+
+    /// Records the open channel for the side-button history; call once per
+    /// frame before handling those buttons. Only the channel left open when
+    /// the frame settled counts, so a click that opens something and then
+    /// moves on in the same frame leaves no extra visit.
+    pub fn track_channel_nav(&mut self) {
+        let open = self.current_channel.filter(|c| self.store.channels.get(c).is_some_and(|ch| can_visit(ch.kind, self.store.is_hidden(ch))));
+        match open {
+            Some(c) => {
+                if self.channel_nav.current().is_some_and(|cur| cur.channel == c) {
+                    return;
+                }
+                self.channel_nav.visit(Visit { channel: c, place: self.current_guild });
+            }
+            None => {
+                if self.channel_nav.current().is_some() {
+                    self.channel_nav.leave();
+                }
+            }
+        }
+    }
+
+    /// Mouse 4 / Mouse 5: back (`forward == false`) or forward through the
+    /// recently visited text channels, skipping ones deleted or hidden since.
+    /// Does nothing when there is nowhere to go.
+    pub fn navigate_channel_history(&mut self, forward: bool) {
+        let store = &self.store;
+        let valid = |v: &Visit| store.channels.get(&v.channel).is_some_and(|c| can_visit(c.kind, store.is_hidden(c)));
+        let target = if forward { self.channel_nav.forward(valid) } else { self.channel_nav.back(valid) };
+        let Some(target) = target else { return };
+        self.guild_pages.open = None;
+        self.current_guild = self.channel_place(&target);
+        self.select_channel(Some(target.channel));
+    }
+
+    /// Where a visited channel opens now: its server (or Home for a DM), or
+    /// Favorites when it was opened there and is still a favourite.
+    fn channel_place(&self, visit: &Visit) -> Option<Id> {
+        let channel = self.store.channels.get(&visit.channel)?;
+        match visit.place {
+            Some(FAVORITES) if self.store.is_favorite(visit.channel) => Some(FAVORITES),
+            Some(g) if g != FAVORITES && self.store.guilds.contains_key(&g) => Some(g),
+            _ => channel.guild_id,
+        }
     }
 
     /// Developer aid for screenshots: RUSTCORD_DEV_VIEW=dm | dm-game |
@@ -6112,6 +6163,9 @@ impl eframe::App for RustCord {
             }
         }
         self.close_to_tray(ctx);
+        if self.screen == Screen::Main {
+            self.track_channel_nav();
+        }
         self.handle_shortcuts(ctx);
         self.pump_events();
         self.translator.poll();
