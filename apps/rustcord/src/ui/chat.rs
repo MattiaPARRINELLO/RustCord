@@ -5963,14 +5963,21 @@ impl RustCord {
         // Streamer Mode → Hide invite links.
         let masked = super::HIDE_INVITES.load(std::sync::atomic::Ordering::Relaxed).then(|| mask_invites(text));
         let text = masked.as_deref().unwrap_or(text);
-        let mut blocks = markdown::parse(text);
+        // Parsed once per message and content, then lent to every frame (see
+        // `super::chat_cache`).
+        let cached = self.chat_cache.borrow_mut().blocks(m.id, text);
         // FakeNitro: its links drawn as the emoji (kept until the end, for
-        // their tooltips).
+        // their tooltips). Its view is laid over a copy of the cached blocks,
+        // which stay as parsed.
         let fake = self.fake_nitro_text.borrow_mut().take();
-        if let Some(mut f) = fake {
-            blocks = self.fake_nitro_blocks(blocks, &mut f);
-            *self.fake_nitro_text.borrow_mut() = Some(f);
-        }
+        let blocks: std::borrow::Cow<'_, [Block]> = match fake {
+            Some(mut f) => {
+                let blocks = self.fake_nitro_blocks((*cached).clone(), &mut f);
+                *self.fake_nitro_text.borrow_mut() = Some(f);
+                std::borrow::Cow::Owned(blocks)
+            }
+            None => std::borrow::Cow::Borrowed(cached.as_slice()),
+        };
         // Emoji-only messages are shown "jumbo", like Discord.
         let emoji_size = match emoji {
             Some(px) => px,
@@ -5978,18 +5985,18 @@ impl RustCord {
             None => lh.unwrap_or((base * 1.375).round()),
         };
         let is_quote = |b: Option<&Block>| matches!(b, Some(Block::Line { kind: LineKind::Quote, .. }));
-        let quote_edges: Vec<(bool, bool)> = (0..blocks.len())
-            .map(|i| (!is_quote(i.checked_sub(1).and_then(|j| blocks.get(j))), !is_quote(blocks.get(i + 1))))
-            .collect();
         // "(edited)" asked for: passed on to the last line when that's text;
         // otherwise set again after the blocks (not before: an earlier line
         // would take it), for the caller to put it on its own line.
         let edited = self.edited_suffix.take();
         let last = blocks.len().saturating_sub(1);
         let edited_inline = edited && matches!(blocks.last(), Some(Block::Line { inlines, .. }) if !inlines.is_empty());
-        for (block_index, block) in blocks.into_iter().enumerate() {
+        for (block_index, block) in blocks.iter().enumerate() {
             let first_block = block_index == 0;
-            let (quote_first, quote_last) = quote_edges[block_index];
+            // A quote's first and last lines round the ends of its bar: read
+            // off the neighbouring blocks, not a vector built every frame.
+            let quote_first = !is_quote(block_index.checked_sub(1).and_then(|j| blocks.get(j)));
+            let quote_last = !is_quote(blocks.get(block_index + 1));
             match block {
                 Block::Code { code, lang } => {
                     // Discord: 6 px above the box (one is the row gap), 18 px
@@ -6009,6 +6016,7 @@ impl RustCord {
                         });
                 }
                 Block::Line { kind, inlines } => {
+                    let kind = *kind;
                     if inlines.is_empty() {
                         // A blank line is a full (empty) line in Discord.
                         ui.add_space(lh.unwrap_or((base * 1.15).round()));
@@ -6048,7 +6056,7 @@ impl RustCord {
                                 ui.spacing_mut().item_spacing.x = 0.0;
                                 let (r, _) = ui.allocate_exact_size(vec2(4.0, lh.unwrap_or((size * 1.375).round())), Sense::hover());
                                 ui.add_space(12.0);
-                                self.inline_row(ui, m, &inlines, size, emoji_size, lh, color, forced, heading, actions);
+                                self.inline_row(ui, m, inlines, size, emoji_size, lh, color, forced, heading, actions);
                                 r
                             });
                             let bar = Rect::from_min_max(row.inner.min, pos2(row.inner.right(), row.response.rect.bottom()));
@@ -6080,12 +6088,12 @@ impl RustCord {
                                         ui.painter().rect_filled(Rect::from_center_size(mc, vec2(4.6, 4.6)), 0.0, color);
                                     }
                                 }
-                                self.inline_row(ui, m, &inlines, size, emoji_size, lh, color, forced, heading, actions);
+                                self.inline_row(ui, m, inlines, size, emoji_size, lh, color, forced, heading, actions);
                             });
                             // Discord: 22 px lines, 26 px apart.
                             ui.add_space(if lh.is_some() { 4.0 } else { 1.0 });
                         }
-                        _ => self.inline_row(ui, m, &inlines, size, emoji_size, lh, color, forced, heading, actions),
+                        _ => self.inline_row(ui, m, inlines, size, emoji_size, lh, color, forced, heading, actions),
                     }
                     if heading {
                         ui.add_space(6.0);
