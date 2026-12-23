@@ -71,6 +71,7 @@ mod nitro_subscriber;
 mod gradient;
 mod role_style;
 mod settings_icons;
+pub mod channel_nav;
 mod shortcuts;
 mod brand_icons;
 mod sidebar;
