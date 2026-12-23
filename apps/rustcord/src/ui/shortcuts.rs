@@ -701,16 +701,24 @@ impl RustCord {
                 false
             });
         });
-        // The mouse's side buttons go back and forward, as in Discord's app,
-        // unless one is a keybind (Push-to-Talk, Toggle Mute, …).
+        // The mouse's side buttons walk the recently visited text channels:
+        // Mouse 4 back, Mouse 5 forward, as in Discord's app, unless one is a
+        // keybind (Push-to-Talk, Toggle Mute, …).
         if signed_in {
-            ctx.input(|i| {
-                for (button, vk, act) in [(egui::PointerButton::Extra1, crate::hotkey::MOUSE_BACK, Action::Back), (egui::PointerButton::Extra2, crate::hotkey::MOUSE_FORWARD, Action::Forward)] {
-                    if i.pointer.button_pressed(button) && !crate::hotkey::is_bound(vk) {
-                        actions.push(act);
-                    }
+            let forward = ctx.input(|i| {
+                if i.pointer.button_pressed(egui::PointerButton::Extra1) && !crate::hotkey::is_bound(crate::hotkey::MOUSE_BACK) {
+                    Some(false)
+                } else if i.pointer.button_pressed(egui::PointerButton::Extra2) && !crate::hotkey::is_bound(crate::hotkey::MOUSE_FORWARD) {
+                    Some(true)
+                } else {
+                    None
                 }
             });
+            if let Some(forward) = forward {
+                if !combos && !self.settings_open && self.switcher.is_none() && !other_dialog_up(ctx) {
+                    self.navigate_channel_history(forward);
+                }
+            }
         }
         if close_combos {
             self.shortcuts_open = false;
