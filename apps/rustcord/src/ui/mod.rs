@@ -133,6 +133,7 @@ pub mod voice_warning;
 pub mod sensitive;
 mod official_notice;
 pub mod standing;
+pub mod mfa;
 pub mod soundboard;
 pub mod badges;
 pub mod invite;
